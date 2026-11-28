@@ -1,0 +1,111 @@
+import asyncio
+import websockets
+import json
+import random
+
+# База данных в оперативной памяти сервера
+USERS = {}        # tag: {"name": name, "ws": websocket}
+GROUPS = {}       # group_id: {"name": name, "members": set(tags)}
+
+def generate_tag():
+    while True:
+        tag = str(random.randint(1000, 9999))
+        if tag not in USERS:
+            return tag
+
+async def broadcast_to_group(group_id, data, sender_ws):
+    if group_id in GROUPS:
+        for member_tag in GROUPS[group_id]["members"]:
+            if member_tag in USERS:
+                client_ws = USERS[member_tag]["ws"]
+                try:
+                    await client_ws.send(json.dumps(data))
+                except:
+                    pass
+
+async def handler(websocket):
+    current_tag = None
+    try:
+        async for message in websocket:
+            data = json.loads(message)
+            action = data.get("action")
+
+            # 1. РЕГИСТРАЦИЯ / ВХОД
+            if action == "register":
+                req_name = data.get("name", "User")
+                req_tag = data.get("tag")
+
+                if req_tag and req_tag not in USERS:
+                    current_tag = req_tag
+                else:
+                    current_tag = generate_tag()
+
+                USERS[current_tag] = {"name": req_name, "ws": websocket}
+                await websocket.send(json.dumps({
+                    "action": "auth_ok",
+                    "tag": current_tag,
+                    "name": req_name
+                }))
+
+            # 2. СОЗДАНИЕ ГРУППЫ
+            elif action == "create_group":
+                group_name = data.get("group_name", "Новая группа")
+                group_id = f"g_{random.randint(100, 999)}"
+                GROUPS[group_id] = {
+                    "name": group_name,
+                    "members": {current_tag}
+                }
+                await websocket.send(json.dumps({
+                    "action": "group_created",
+                    "group_id": group_id,
+                    "group_name": group_name
+                }))
+
+            # 3. ДОБАВЛЕНИЕ ЧЕЛОВЕКА В ГРУППУ ПО ТЕГУ #XXXX
+            elif action == "add_to_group":
+                group_id = data.get("group_id")
+                target_tag = data.get("target_tag")
+
+                if group_id in GROUPS and target_tag in USERS:
+                    GROUPS[group_id]["members"].add(target_tag)
+                    # Оповещаем добавленного
+                    target_ws = USERS[target_tag]["ws"]
+                    await target_ws.send(json.dumps({
+                        "action": "added_to_group",
+                        "group_id": group_id,
+                        "group_name": GROUPS[group_id]["name"]
+                    }))
+                    # Оповещаем группу
+                    await broadcast_to_group(group_id, {
+                        "action": "system_msg",
+                        "group_id": group_id,
+                        "text": f"Пользователь {USERS[target_tag]['name']}#{target_tag} добавлен в группу!"
+                    }, websocket)
+
+            # 4. ОТПРАВКА СООБЩЕНИЯ В ГРУППУ
+            elif action == "send_msg":
+                group_id = data.get("group_id")
+                text = data.get("text")
+                sender_name = USERS[current_tag]["name"]
+                
+                await broadcast_to_group(group_id, {
+                    "action": "new_msg",
+                    "group_id": group_id,
+                    "sender": f"{sender_name}#{current_tag}",
+                    "text": text
+                }, websocket)
+
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    finally:
+        if current_tag and current_tag in USERS:
+            del USERS[current_tag]
+
+async def main():
+    # Запуск сервера на порту 8765
+    async with websockets.serve(handler, "0.0.0.0", 8765):
+        print("Сервер мессенджера запущен на порту 8765...")
+        await asyncio.Future()
+
+if __name__ == "__main__":
+    asyncio.run(main())
